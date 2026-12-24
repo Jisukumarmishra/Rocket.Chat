@@ -720,15 +720,27 @@ export class TeamService extends ServiceClassInternal implements ITeamService {
 			};
 		}
 
-		const users = await Users.findActive({ ...query }).toArray();
-		const userIds = users.map((m) => m._id);
+		const teamMembers = await TeamMember.findByTeamId(teamId, { projection: { userId: 1 } }).toArray();
+		const matchingUsers = await Users.findActiveByIdsMatching(
+			teamMembers.map(({ userId }) => userId),
+			query,
+			{ projection: { _id: 1 } },
+		).toArray();
+
 		const { cursor, totalCount } = TeamMember.findPaginatedMembersInfoByTeamId(teamId, count, offset, {
-			userId: { $in: userIds },
+			userId: { $in: matchingUsers.map(({ _id }) => _id) },
 		});
+		const [records, total] = await Promise.all([cursor.toArray(), totalCount]);
+
+		const users = await Users.findByIds(
+			records.map(({ userId }) => userId),
+			{ projection: { username: 1, name: 1, status: 1, settings: 1 } },
+		).toArray();
+		const usersById = new Map(users.map((user) => [user._id, user]));
 
 		const results: ITeamMemberInfo[] = [];
-		for await (const record of cursor) {
-			const user = users.find((u) => u._id === record.userId);
+		for (const record of records) {
+			const user = usersById.get(record.userId);
 			if (!user) {
 				continue;
 			}
@@ -751,7 +763,7 @@ export class TeamService extends ServiceClassInternal implements ITeamService {
 		}
 
 		return {
-			total: await totalCount,
+			total,
 			records: results,
 		};
 	}

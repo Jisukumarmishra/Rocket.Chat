@@ -16,6 +16,8 @@ const Users = {
 	findOneById: sinon.stub(),
 	findActiveByIdsOrUsernames: sinon.stub(),
 	findActiveByIds: sinon.stub(),
+	findActiveByIdsMatching: sinon.stub(),
+	findByIds: sinon.stub(),
 };
 
 const Message = {
@@ -26,7 +28,12 @@ const Room = { create: sinon.stub() };
 
 const Team = { insertOne: sinon.stub(), updateMainRoomForTeam: sinon.stub() };
 
-const TeamMember = { insertMany: sinon.stub() };
+const TeamMember = {
+	insertMany: sinon.stub(),
+	findOneByUserIdAndTeamId: sinon.stub(),
+	findByTeamId: sinon.stub(),
+	findPaginatedMembersInfoByTeamId: sinon.stub(),
+};
 
 const checkUsernameAvailability = sinon.stub();
 
@@ -216,6 +223,71 @@ describe('Team service', () => {
 		expect(filterDefaultChannelsForUser.calledOnce).to.be.true;
 		expect(filterDefaultChannelsForUser.firstCall.args[2]?.refreshUserAttributes).to.not.be.true;
 		expect(filterDefaultChannelsForUser.firstCall.args[2]?.audit).to.equal(false);
+	});
+
+	describe('members', () => {
+		const createdAt = new Date('2026-01-01T00:00:00.000Z');
+		const createdBy = { _id: 'owner', username: 'owner' };
+		const cursorOf = (docs: unknown[]) => ({ toArray: () => Promise.resolve(docs) });
+
+		beforeEach(() => {
+			Users.findActiveByIdsMatching.reset();
+			Users.findByIds.reset();
+			TeamMember.findOneByUserIdAndTeamId.reset();
+			TeamMember.findByTeamId.reset();
+			TeamMember.findPaginatedMembersInfoByTeamId.reset();
+
+			TeamMember.findOneByUserIdAndTeamId.resolves({ _id: 'membership' });
+			TeamMember.findByTeamId.returns(cursorOf([{ userId: 'user-1' }, { userId: 'user-2' }, { userId: 'inactive' }]));
+			Users.findActiveByIdsMatching.returns(cursorOf([{ _id: 'user-1' }, { _id: 'user-2' }]));
+			TeamMember.findPaginatedMembersInfoByTeamId.returns({
+				cursor: cursorOf([{ _id: 'member-2', userId: 'user-2', roles: ['owner'], createdBy, createdAt }]),
+				totalCount: Promise.resolve(2),
+			});
+			Users.findByIds.returns(cursorOf([{ _id: 'user-2', username: 'user.two', name: 'User Two', status: 'online' }]));
+		});
+
+		it('should look for the matching users only among the members of the team', async () => {
+			const query = { name: /user/i };
+
+			await service.members('user-1', 'team-id', false, { offset: 0, count: 50 }, query);
+
+			expect(TeamMember.findByTeamId.firstCall.args[0]).to.equal('team-id');
+			expect(Users.findActiveByIdsMatching.calledOnce).to.be.true;
+			expect(Users.findActiveByIdsMatching.firstCall.args[0]).to.deep.equal(['user-1', 'user-2', 'inactive']);
+			expect(Users.findActiveByIdsMatching.firstCall.args[1]).to.equal(query);
+			expect(TeamMember.findPaginatedMembersInfoByTeamId.firstCall.args[3]).to.deep.equal({ userId: { $in: ['user-1', 'user-2'] } });
+		});
+
+		it('should load the details of only the users on the requested page', async () => {
+			const result = await service.members('user-1', 'team-id', false, { offset: 1, count: 1 });
+
+			expect(TeamMember.findPaginatedMembersInfoByTeamId.firstCall.args.slice(0, 3)).to.deep.equal(['team-id', 1, 1]);
+			expect(Users.findByIds.calledOnce).to.be.true;
+			expect(Users.findByIds.firstCall.args[0]).to.deep.equal(['user-2']);
+			expect(result.total).to.equal(2);
+			expect(result.records).to.have.length(1);
+			expect(result.records[0]).to.deep.include({ roles: ['owner'], createdBy, createdAt });
+			expect(result.records[0].user).to.deep.include({ _id: 'user-2', username: 'user.two', name: 'User Two', status: 'online' });
+		});
+
+		it('should skip a member whose user was removed while the page was loading', async () => {
+			Users.findByIds.returns(cursorOf([]));
+
+			const result = await service.members('user-1', 'team-id', false);
+
+			expect(result.records).to.deep.equal([]);
+		});
+
+		it('should not read any user when the caller is not allowed to see the team', async () => {
+			TeamMember.findOneByUserIdAndTeamId.resolves(null);
+
+			const result = await service.members('outsider', 'team-id', false);
+
+			expect(result).to.deep.equal({ total: 0, records: [] });
+			expect(Users.findActiveByIdsMatching.called).to.be.false;
+			expect(Users.findByIds.called).to.be.false;
+		});
 	});
 
 	describe('unsetTeamIdOfRooms', () => {
